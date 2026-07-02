@@ -1,0 +1,27 @@
+{
+  "_comment": "Local development only. Copy to local.settings.json (gitignored). NEVER put real secret values in a committed file — locally, GITHUB_WEBHOOK_SECRET and GITHUB_APP_PRIVATE_KEY may hold dev-only values; in Azure they are Key Vault references.",
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "GITHUB_WEBHOOK_SECRET": "<dev-only-value>",
+    "GITHUB_APP_PRIVATE_KEY": "<dev-only-value>",
+    "ALLOWED_TEMPLATE_REPOS": "your-org/your-template-repo",
+    "GITHUB_APP_ID": "<app id>",
+    "GITHUB_INSTALLATION_ID": "<installation id>",
+    "APP_PREFIX": "citapp",
+    "AZURE_SUBSCRIPTION_ID": "<subscription guid>",
+    "AZURE_TENANT_ID": "<tenant guid>",
+    "LOCATION": "uksouth",
+    "ACR_ID": "/subscriptions/<sub>/resourceGroups/rg-poc-platform/providers/Microsoft.ContainerRegistry/registries/<acr>",
+    "ACR_LOGIN_SERVER": "<acr>.azurecr.io",
+    "ACA_ENVIRONMENT_ID": "/subscriptions/<sub>/resourceGroups/rg-poc-platform/providers/Microsoft.App/managedEnvironments/cae-shared",
+    "PLATFORM_KEY_VAULT_NAME": "<vault name>",
+    "TLS_CERT_NAME": "internal-wildcard-cert",
+    "INTERNAL_DNS_ZONE": "containers.internal.example.com",
+    "DNS_ZONE_RESOURCE_GROUP": "rg-poc-hub",
+    "CERT_BINDER_ROLE_DEFINITION_ID": "/subscriptions/<sub>/providers/Microsoft.Authorization/roleDefinitions/<guid>",
+    "STATE_TABLE_ACCOUNT": "<storage account>",
+    "STATE_TABLE_NAME": "repoSlugs"
+  }
+}

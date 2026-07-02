@@ -1,0 +1,32 @@
+// Example parameters for the one-off bootstrap deployment.
+// Copy to main.parameters.jsonc, fill in YOUR values, and keep the copy out
+// of source control if you add anything organisation-identifying.
+// There are no secret parameters here — the jumpbox password is prompted
+// interactively at deploy time (leave it out of this file).
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": { "value": "uksouth" },
+    "hubRgName": { "value": "rg-poc-hub" },
+    "platformRgName": { "value": "rg-poc-platform" },
+
+    // Replace with your organisation's internal DNS suffix. This is the zone
+    // your internal DNS team will conditionally forward to the resolver.
+    "internalDnsZoneName": { "value": "containers.internal.example.com" },
+
+    // Simulated internal-user components (jumpbox + Bastion). Set false at
+    // go-live — real users arrive via ExpressRoute/VPN.
+    "deploySimulatedInternal": { "value": true },
+    "jumpboxAdminUsername": { "value": "pocadmin" },
+
+    // Cost owner to supply real figures.
+    "monthlyBudgetAmount": { "value": 500 },
+    "budgetContactEmails": { "value": ["platform-team@example.com"] },
+
+    // Spec target is "Disabled" (private endpoint only), but GitHub-hosted
+    // runners cannot push to a private-only registry. Keep Enabled until
+    // self-hosted runners exist. See docs/KNOWN-GAPS.md.
+    "acrPublicNetworkAccess": { "value": "Enabled" }
+  }
+}

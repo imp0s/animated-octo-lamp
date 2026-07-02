@@ -1,0 +1,163 @@
+# ============================================================================
+# Deploy to the shared Azure Container Apps environment.
+#
+# Authentication is OIDC-only (azure/login federated credential). There are
+# NO secrets in this repository or in GitHub — every value referenced below
+# is a non-secret GitHub Actions *repository variable* written by the
+# platform provisioner when this repo was created from the template.
+# See docs/DEVELOPER-GUIDE.md for the full variable list.
+#
+# The federated credential only trusts refs/heads/main, so this workflow can
+# only obtain Azure tokens when run from the main branch.
+# ============================================================================
+name: Deploy to Azure Container Apps
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # required for OIDC federation with Entra ID
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check provisioning has completed
+        run: |
+          if [ -z "${{ vars.AZURE_CLIENT_ID }}" ] || [ -z "${{ vars.REPO_SLUG }}" ]; then
+            echo "::error::Repository variables are not set yet. The platform" \
+                 "provisioner writes them shortly after the repo is created" \
+                 "from the template. If this persists, contact the platform team."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC — no secrets)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Rewrite compose file for deployment
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 scripts/rewrite_compose.py \
+            --compose docker-compose.yml \
+            --slug "${{ vars.REPO_SLUG }}" \
+            --registry "${{ vars.ACR_LOGIN_SERVER }}" \
+            --tag "${{ github.sha }}" \
+            --out-compose "$RUNNER_TEMP/deploy.compose.yml" \
+            --out-manifest "$RUNNER_TEMP/deploy.manifest.json"
+
+      - name: ACR login
+        run: az acr login --name "${ACR_LOGIN_SERVER%%.*}"
+        env:
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+
+      - name: Build and push images
+        run: |
+          jq -c '.services[] | select(.build_context != null)' \
+              "$RUNNER_TEMP/deploy.manifest.json" | while read -r svc; do
+            image=$(jq -r '.image' <<<"$svc")
+            context=$(jq -r '.build_context' <<<"$svc")
+            dockerfile=$(jq -r '.dockerfile // empty' <<<"$svc")
+            echo "==> building $image from $context"
+            docker build ${dockerfile:+-f "$context/$dockerfile"} -t "$image" "$context"
+            docker push "$image"
+          done
+
+      - name: Deploy (compose create on first run, update thereafter)
+        run: |
+          set -euo pipefail
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          manifest="$RUNNER_TEMP/deploy.manifest.json"
+          existing=$(az containerapp list -g "$RG" --query "[].name" -o tsv)
+
+          missing=0
+          while read -r app; do
+            grep -qxF "$app" <<<"$existing" || missing=1
+          done < <(jq -r '.services[].app_name' "$manifest")
+
+          if [ "$missing" = "1" ]; then
+            echo "==> first deploy: az containerapp compose create"
+            az containerapp compose create \
+              --resource-group "$RG" \
+              --environment "${{ vars.ACA_ENVIRONMENT_ID }}" \
+              --compose-file-path "$RUNNER_TEMP/deploy.compose.yml"
+          fi
+
+          # Attach the AcrPull managed identity and pin the registry, then
+          # roll every app to this build's image. On first deploy the compose
+          # step may briefly report a failed revision until the identity is
+          # attached — the update below supersedes it (compose support is
+          # public preview; see docs/KNOWN-GAPS.md).
+          jq -r '.services[].app_name' "$manifest" | while read -r app; do
+            image=$(jq -r --arg a "$app" \
+              '.services[] | select(.app_name==$a) | .image' "$manifest")
+            az containerapp identity assign -g "$RG" -n "$app" \
+              --user-assigned "${{ vars.ACR_PULL_IDENTITY_ID }}" -o none
+            az containerapp registry set -g "$RG" -n "$app" \
+              --server "${{ vars.ACR_LOGIN_SERVER }}" \
+              --identity "${{ vars.ACR_PULL_IDENTITY_ID }}" -o none
+            echo "==> updating $app -> $image"
+            az containerapp update -g "$RG" -n "$app" --image "$image" -o none
+          done
+
+      - name: Inject real cross-service addresses
+        run: |
+          set -euo pipefail
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          jq -c '.env_overrides[]' "$RUNNER_TEMP/deploy.manifest.json" | while read -r ov; do
+            app=$(jq -r '.app_name' <<<"$ov")
+            var=$(jq -r '.var' <<<"$ov")
+            value=$(jq -r '.value' <<<"$ov")
+            echo "==> $app: $var=$value"
+            az containerapp update -g "$RG" -n "$app" \
+              --set-env-vars "$var=$value" -o none
+          done
+
+      - name: Bind internal domain and certificate
+        id: bind
+        run: |
+          exposed=$(jq -r '.exposed_app' "$RUNNER_TEMP/deploy.manifest.json")
+          bash scripts/bind_domain.sh \
+            --app "$exposed" \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --environment-id "${{ vars.ACA_ENVIRONMENT_ID }}" \
+            --key-vault "${{ vars.PLATFORM_KEY_VAULT_NAME }}" \
+            --cert-name "${{ vars.TLS_CERT_NAME }}" \
+            --dns-zone "${{ vars.INTERNAL_DNS_ZONE }}" \
+            --dns-zone-rg "${{ vars.DNS_ZONE_RESOURCE_GROUP }}"
+
+      - name: Job summary
+        run: |
+          RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          manifest="$RUNNER_TEMP/deploy.manifest.json"
+          {
+            echo "## Deployment summary"
+            echo ""
+            echo "| Service | Container App | Ingress FQDN |"
+            echo "|---|---|---|"
+            jq -r '.services[] | [.service, .app_name] | @tsv' "$manifest" \
+              | while IFS=$'\t' read -r svc app; do
+                fqdn=$(az containerapp show -g "$RG" -n "$app" \
+                  --query properties.configuration.ingress.fqdn -o tsv 2>/dev/null || echo "-")
+                echo "| $svc | $app | ${fqdn:--} |"
+              done
+            echo ""
+            echo "### Your app's URL (internal network only)"
+            echo ""
+            echo "**https://${{ steps.bind.outputs.BOUND_HOSTNAME }}**"
+            echo ""
+            echo "_Resolvable and reachable only from the internal network._"
+          } >> "$GITHUB_STEP_SUMMARY"

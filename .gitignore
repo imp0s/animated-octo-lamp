@@ -1,0 +1,27 @@
+# --- never commit filled-in config: only *.example* variants belong in git ---
+platform/bicep/main.parameters.jsonc
+platform/bicep/main.parameters.json
+platform/provisioner/local.settings.json
+
+# --- secrets must never exist in the working tree long enough to slip in ---
+*.pfx
+*.pem
+*.key
+*.env
+.env*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Azure Functions
+.python_packages/
+.azure/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
