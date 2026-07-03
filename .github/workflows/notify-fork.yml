@@ -1,0 +1,42 @@
+# ============================================================================
+# Zero-privilege notifier: files an issue in THIS repo whenever someone
+# forks it, so an admin doesn't have to poll GitHub for new forks before
+# deciding whether to run provision-fork.yml. No Azure credentials are used
+# or needed here — this workflow only ever reads the fork event payload and
+# writes an issue with the default GITHUB_TOKEN.
+# ============================================================================
+name: Notify on new fork
+
+on:
+  fork:
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: File a tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORKEE: ${{ github.event.forkee.full_name }}
+          FORKEE_URL: ${{ github.event.forkee.html_url }}
+          FORKER: ${{ github.actor }}
+        run: |
+          gh label create "fork-request" --repo "${{ github.repository }}" \
+            --color "0e8a16" --description "A new fork needs review" 2>/dev/null || true
+          BODY=$(printf '%s\n\n%s\n%s\n\n%s\n%s\n%s\n\n%s\n' \
+            "${FORKER} forked this repo: ${FORKEE_URL}" \
+            "If they've asked to be onboarded, review the fork, then run" \
+            "provision-fork.yml (Actions tab -> Provision a forked repo) with:" \
+            '```' \
+            "fork_full_name: ${FORKEE}" \
+            '```' \
+            "That workflow requires approval in the fork-provisioning environment before it touches Azure. Close this issue once handled.")
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "New fork: ${FORKEE}" \
+            --label "fork-request" \
+            --body "$BODY"

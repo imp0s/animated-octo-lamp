@@ -1,0 +1,40 @@
+# ============================================================================
+# Citizen-developer app definition (platform contract — see docs/DEVELOPER-GUIDE.md)
+#
+# Platform conventions (REQUIRED):
+#   1. Cross-service addresses MUST be read from environment variables and
+#      never hardcoded in app config or baked into images. The plain service
+#      name may only appear as the *default* value (used for local `docker
+#      compose up`); CI overrides the real value at deploy time.
+#   2. Exactly one service (or an explicit, documented set) carries the label
+#      `x-azure-expose=true`. That service gets an internal custom domain +
+#      TLS cert bound to it. Unlabelled services are reachable only from
+#      sibling containers inside the shared environment.
+#   3. Every env var that points at a sibling service MUST be declared in the
+#      `x-azure-service-refs` block below. CI uses this mapping to inject the
+#      real (renamed) internal address after deployment. Do not rely on the
+#      defaults resolving in Azure — they will not.
+#   4. Do NOT use Azure Files-backed `volumes:` — not cleanly supported by
+#      `az containerapp compose` (public preview).
+# ============================================================================
+
+services:
+  frontend:
+    build: ./frontend
+    environment:
+      - BACKEND_URL=${BACKEND_URL:-http://backend:8080}
+    ports:
+      - "8080:8080"
+    labels:
+      - "x-azure-expose=true"
+
+  backend:
+    build: ./backend
+    expose:
+      - "8080"
+
+# Explicit mapping of <service> -> { <ENV_VAR>: <target service> }.
+# CI rewrites each var to http://<repo_slug>-<target-service> after deploy.
+x-azure-service-refs:
+  frontend:
+    BACKEND_URL: backend
