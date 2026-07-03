@@ -2,32 +2,36 @@
 
 How to build and run your app on the shared Azure Container Apps platform.
 
-## 1. Create your repository
+## 1. Fork the repository
 
-Use GitHub's **"Use this template"** button (or ask your GitHub org admins to
-fork it for you) to create a **new repository inside the organisation**.
+Click **Fork** on the central repo. That's it on your end for now — this
+platform provisions forks on request, not automatically:
 
-> Keep your repository **private/internal to the organisation**. The
-> provisioning automation writes non-secret configuration values (tenant ID,
-> subscription ID, resource IDs) into your repo's Actions variables; those
-> are not credentials, but they should not be published to the internet.
+1. GitHub notifies the platform admins that you forked it (a zero-privilege
+   workflow in the central repo files a tracking issue there).
+2. Let an admin know you'd like to be onboarded, if they haven't already
+   noticed. An admin reviews your fork, then runs the central repo's
+   **`provision-fork.yml`** workflow against it — that run requires a second
+   admin's approval before it touches Azure (defence in depth for a platform
+   that provisions cloud resources for public forks).
+3. That workflow's job summary contains a block of `gh variable set ...`
+   commands. **The admin sends you those commands** — run them yourself,
+   from a checkout of **your own fork**, authenticated as yourself
+   (`gh auth login`). This is the one manual step in the whole pipeline: no
+   automation can write into your fork on your behalf (GitHub gives the
+   central repo no access to it), and nothing here is a secret to be
+   nervous about pasting — there's no password anywhere in this flow, only
+   OIDC federation identifiers.
 
-Two things happen automatically within a few minutes of creation:
+**Do not run the deploy workflow until you've set those variables.** It
+fails fast with a clear message if they're missing.
 
-1. A platform webhook fires and the provisioner creates your Azure resource
-   group, your CI identity and your image-pull identity.
-2. Your repo's **Actions variables** are populated (Settings → Secrets and
-   variables → Actions → *Variables* tab).
-
-**Do not run the deploy workflow until the variables exist.** The workflow
-fails fast with a clear message if provisioning hasn't finished. If the
-variables never appear, your repo probably wasn't created from an approved
-template — contact the platform team.
-
-## 2. The variables you receive
+## 2. The variables you'll set
 
 All of these are **variables, not secrets** — there is deliberately not a
-single secret in your repository or its GitHub settings.
+single secret in your repository or its GitHub settings. Set them at
+Settings → Secrets and variables → Actions → *Variables* tab, or via the
+`gh variable set` commands your admin gave you.
 
 | Variable | What it is |
 |---|---|
@@ -132,7 +136,7 @@ platform team before building. See [SECURITY.md](SECURITY.md).
 
 | Symptom | Likely cause |
 |---|---|
-| Workflow fails at "Check provisioning" | Provisioner hasn't run yet, or repo not created from an approved template |
+| Workflow fails at "Check provisioning" | `provision-fork.yml` hasn't been run for your fork yet — ask an admin |
 | `azure/login` fails | You're not on `main`, or the federated credential is missing — contact platform team |
 | First deploy shows a failed revision, then recovers | Known preview rough edge — the pull identity attaches right after `compose create`; the follow-up update supersedes the failed revision |
 | App deployed but sibling calls fail | Missing/incorrect `x-azure-service-refs` entry |

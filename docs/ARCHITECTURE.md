@@ -38,24 +38,43 @@ Per-repo RG (rg-<prefix>-<slug>)                one per approved repo
 |---|---|
 | `cae-shared` | Workload-profile environment (Consumption profile), `internal: true`, VNet-injected, public access disabled |
 | ACR (shared) | Premium, admin user disabled, private endpoint; public access temporarily Enabled for GitHub-hosted runners (see KNOWN-GAPS) |
-| Key Vault (shared) | RBAC-only; TLS cert + provisioner secrets |
+| Key Vault (shared) | RBAC-only; holds the one operational secret (the internal TLS cert) |
 | `udr-poc-platform` | 0.0.0.0/0 → hub firewall from the ACA subnet |
 
-## Provisioning flow (one-time per repo)
+## Provisioning flow (one-time per fork, entirely GitHub Actions)
+
+There is no Azure Function, no webhook listener, and no infrastructure
+outside GitHub in this design — the central repo's own workflows do the
+provisioning, authenticated to Azure over OIDC. The only thing that ever ran
+outside GitHub is the single one-time creation of that OIDC trust
+(`platform/bootstrap-admin-identity.sh` — see platform/README.md §1).
 
 ```
-repo created from template
-        │  org webhook (HMAC-signed)
+developer forks the central repo
+        │  GitHub `fork` event (repo is public — anyone can do this)
         ▼
-func-poc-provisioner
-        ├─ 1. template on allow-list?  no → log + stop
-        ├─ 2. slug = SHA-256(repo id)[:10]; store mapping in Table Storage
-        ├─ 3. create rg-<prefix>-<slug>
-        ├─ 4. create app registration + OIDC federated credential (main only)
+notify-fork.yml   [runs in the central repo, zero privileges]
+        └─ files a tracking issue in the central repo
+
+admin reviews the fork, runs provision-fork.yml (workflow_dispatch)
+        │  gated by the `fork-provisioning` GitHub Environment
+        │  (requires a second admin's approval before proceeding)
+        ▼
+provision-fork.yml  [runs in the central repo, authenticated via OIDC
+                      as the admin identity]
+        ├─ 1. verify the target repo's `parent` really is this repo
+        ├─ 2. slug = SHA-256(fork's numeric repo id)[:10]
+        ├─ 3. create rg-<prefix>-<slug>  (RG only — no VNet/subnet)
+        ├─ 4. create app registration + OIDC federated credential,
+        │      subject repo:<fork-owner>/<fork-name>:ref:refs/heads/main
         ├─ 5. RBAC: Contributor (own RG), AcrPush, cert secret read,
         │          DNS zone contributor, cert-binder on CAE
-        ├─ 6. create AcrPull managed identity
-        └─ 7. write GitHub repo VARIABLES (no secrets — OIDC only)
+        ├─ 6. create + RBAC an AcrPull managed identity
+        ├─ 7. commit the slug mapping to platform/state/repo-slugs.json
+        └─ 8. print `gh variable set ...` commands in the job summary
+              for the fork owner to run themselves — GitHub gives the
+              central repo no way to write into an arbitrary fork, so
+              this hand-off is the one manual step in the pipeline
 ```
 
 ## Deploy flow (every push to main)
@@ -98,8 +117,8 @@ internal client
 ¹ If the hash starts with a digit it is prefixed with `a` (kept at 10 chars)
 — Container App names must start with a letter.
 
-The `<prefix>` is a provisioner config value (`APP_PREFIX`, default
-`citapp`) — set it to match your internal naming standard.
+The `<prefix>` is a `provision-fork.yml` workflow input (`app_prefix`,
+default `citapp`) — set it to match your internal naming standard.
 
 ## Quotas and guardrails
 

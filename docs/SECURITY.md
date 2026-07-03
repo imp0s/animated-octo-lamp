@@ -16,78 +16,90 @@
 
 ## Design: there are no CI secrets, anywhere
 
-The entire pipeline is built on **OIDC federation**. Every value the deploy
-workflow needs is a non-secret GitHub Actions *variable*:
+The entire pipeline — bootstrap, per-fork provisioning, and every fork's own
+deploy — is built on **OIDC federation** and runs **inside GitHub Actions**.
+Every value any workflow needs is a non-secret GitHub Actions *variable*:
 
-- Each repo gets an Entra app registration with a **federated credential**
-  trusting exactly one subject: `repo:<org>/<repo>:ref:refs/heads/main`.
-  GitHub's OIDC token is exchanged directly for an Azure token at run time.
-  There is **no client secret to steal, leak or rotate** — deploys from any
-  other repo or branch cannot obtain a token at all.
+- The central repo's own **admin identity** (one Entra app registration,
+  created once — see below) has two federated credentials: one trusting
+  `repo:<org>/<central-repo>:ref:refs/heads/main` (used by
+  `infra-bootstrap.yml`) and one trusting
+  `repo:<org>/<central-repo>:environment:fork-provisioning` (used by
+  `provision-fork.yml`, so the token is only issued once that environment's
+  required reviewers have approved the run).
+- Each **fork** gets its own Entra app registration with a federated
+  credential trusting exactly one subject:
+  `repo:<fork-owner>/<fork-name>:ref:refs/heads/main`. GitHub's OIDC token
+  is exchanged directly for an Azure token at run time. There is **no
+  client secret to steal, leak or rotate**, for the admin identity or any
+  fork's identity — deploys from any other repo or branch simply cannot
+  obtain a token.
 - Container apps pull images with a **managed identity** (`AcrPull`), not
   registry passwords. The ACR admin user is disabled.
-- The provisioner function talks to Azure/Graph with its **system-assigned
-  managed identity** and to GitHub as a **GitHub App** whose private key it
-  reads from Key Vault at run time.
 
-Because federation is pinned to `refs/heads/main`, protect `main` in every
-app repo: require pull requests, block force-pushes. That branch *is* the
-deployment trust boundary.
+Because federation is pinned to `refs/heads/main`, protect `main` in the
+central repo and tell developers to protect it in their forks — that branch
+*is* the deployment trust boundary, for both the admin identity and every
+fork's identity.
+
+## Who can touch what (GitHub's own permission model, not custom code)
+
+- **Anyone** can fork the repo (required — it's public) and read its files.
+- **Only Write+ collaborators** (admins) on the central repo can view or set
+  its secrets/variables, or trigger any of its workflows. This is a GitHub
+  default for the Read role, not something built for this platform.
+- **`provision-fork.yml` additionally requires approval** from a required
+  reviewer on the `fork-provisioning` GitHub Environment before the job
+  runs — so provisioning a fork always takes two admins' say-so, even though
+  triggering the workflow only requires one.
+- Each fork owner controls their own fork's secrets/variables/workflows via
+  their own GitHub permissions on their own repo — the central repo cannot
+  reach in and change anything there, which is precisely why the platform
+  hands them commands to run themselves rather than writing for them.
 
 ## Where every secret lives
 
-All secret material exists in exactly one place: the shared **Key Vault**
-(RBAC authorisation mode, soft delete + purge protection on).
+There is exactly **one** operational secret in the whole system: the
+internal-CA TLS certificate, held in the shared **Key Vault** (RBAC
+authorisation mode, soft delete + purge protection on).
 
 | Secret (Key Vault name) | Purpose | Read by |
 |---|---|---|
-| `internal-wildcard-cert` (certificate) | Internal-CA TLS cert bound to app hostnames | Per-repo CI identities (scoped to this secret only) |
-| `github-webhook-secret` | HMAC validation of the org webhook | Provisioner function only |
-| `github-app-private-key` | GitHub App auth for writing repo variables | Provisioner function only |
+| `internal-wildcard-cert` (certificate) | Internal-CA TLS cert bound to app hostnames | Each fork's own CI identity (scoped to this secret only) |
 
-Nothing else is a secret. Repo variables (tenant ID, subscription ID,
-resource IDs, slugs) are configuration, not credentials — but keep app repos
-org-internal so they aren't broadcast.
+Everything else that looks like configuration — tenant ID, subscription ID,
+resource IDs, slugs — is a GitHub Actions **variable**, not a secret, and is
+never treated as one.
 
-## How the secrets are protected
+## How the secret is protected
 
 - **RBAC, least privilege, narrow scope.** The vault uses Azure RBAC (no
-  access policies). Per-repo CI identities get `Key Vault Secrets User`
-  scoped to **the TLS cert secret only** — they cannot enumerate or read
-  anything else in the vault. The provisioner's identity has
-  `Key Vault Secrets User` at vault scope; humans get nothing by default.
-- **No secret ever transits GitHub.** The provisioner writes only variables;
-  the workflow fetches the cert PFX directly from Key Vault over an
-  OIDC-authenticated session onto the runner's ephemeral disk, uses it, and
-  the runner is destroyed.
-- **Key Vault references** feed the two provisioner secrets into the
-  function as app settings — the values never appear in Bicep, source, or
-  deployment logs.
+  access policies). Each fork's CI identity gets `Key Vault Secrets User`
+  scoped to **the TLS cert secret only** — it cannot enumerate or read
+  anything else in the vault. Humans get nothing by default.
+- **No secret ever transits GitHub.** Each fork's `deploy.yml` fetches the
+  cert PFX directly from Key Vault over an OIDC-authenticated session onto
+  the runner's ephemeral disk, uses it, and the runner is destroyed.
 - **Auditability**: enable Key Vault diagnostic logging to the shared Log
   Analytics workspace so every secret read is attributable to an identity.
 
-## How to retrieve a secret (authorised operators)
+## How to retrieve or rotate the secret (authorised operators)
 
-Grant yourself (via PIM/temporary assignment, ideally) `Key Vault Secrets
-User` on the specific secret, then:
+Grant yourself (via PIM/temporary assignment, ideally) `Key Vault
+Certificates Officer` on the vault, then:
 
 ```bash
-# Read a secret value
-az keyvault secret show --vault-name <vault-name> --name github-webhook-secret --query value -o tsv
-
-# Download the TLS cert as PFX (stored base64 in the secret endpoint)
-az keyvault secret show --vault-name <vault-name> --name internal-wildcard-cert \
-  --query value -o tsv | base64 -d > cert.pfx
+az keyvault certificate import --vault-name <vault-name> \
+  --name internal-wildcard-cert --file wildcard.pfx
 ```
 
-To rotate: write a new version (`az keyvault secret set` /
-`az keyvault certificate import`) — consumers always read the latest
-version, so rotation needs no config change. For the webhook secret, update
-the GitHub org webhook to match in the same change window.
+Consumers always read the latest version, so rotation needs no other
+workflow or config change — just import the renewed cert under the same
+name.
 
-## Per-repo blast radius
+## Per-fork blast radius
 
-Each repo's CI identity holds, in total:
+Each fork's CI identity holds, in total:
 
 | Role | Scope |
 |---|---|
@@ -97,23 +109,29 @@ Each repo's CI identity holds, in total:
 | Private DNS Zone Contributor | The internal app zone only |
 | Certificate Binder (custom role) | The shared CAE — cert upload/read + join only |
 
-A compromised app repo can therefore trash its own resource group and its
-DNS records, push images, and read one certificate — it cannot touch other
-repos' resource groups, the platform network, the vault at large, or the
-subscription. (It *can* call other repos' containers over the flat internal
+A compromised fork can therefore trash its own resource group and its DNS
+records, push images, and read one certificate — it cannot touch other
+forks' resource groups, the platform network, the vault at large, or the
+subscription. (It *can* call other forks' containers over the flat internal
 network — a known, accepted gap in this base build; see
 [KNOWN-GAPS.md](KNOWN-GAPS.md).)
 
-## The provisioner is the most privileged component
+## The admin identity is the most privileged component
 
-Its managed identity holds **Contributor + User Access Administrator at
-subscription scope** and Graph `Application.ReadWrite.OwnedBy`. Mitigations:
+Its Entra app registration holds **Contributor + User Access Administrator
+at subscription scope** and Graph `Application.ReadWrite.OwnedBy` — because
+`provision-fork.yml` needs to create resource groups, app registrations, and
+role assignments for arbitrary forks. Mitigations:
 
-- It accepts only HMAC-signed webhooks (secret in Key Vault) and acts only
-  on `repository created` events whose template is on the allow-list.
-- It creates app registrations it owns, with federated credentials only —
-  it can never mint client secrets for them.
+- It has **no client secret** — federated credentials only, scoped to two
+  exact subjects (this repo's `main` branch, and this repo's
+  `fork-provisioning` environment). It cannot be used from anywhere else.
+- `provision-fork.yml` verifies the target's `parent.full_name` really is
+  this repo before doing anything, and every Azure operation it performs is
+  scoped to a fresh `rg-<prefix>-<slug>` plus a handful of least-privilege
+  role assignments — never broader.
+- Provisioning a fork requires a **second admin's approval** via the
+  `fork-provisioning` GitHub Environment.
 - Harden further in production: replace Contributor/UAA with a custom role
-  limited to RG create + the five role IDs it assigns, add IP restrictions
-  so only GitHub webhook ranges reach it, and alert on its activity in the
-  activity log.
+  limited to RG create + the five role IDs `provision_fork.sh` assigns, and
+  alert on the admin identity's activity in the Azure activity log.

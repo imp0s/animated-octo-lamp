@@ -1,20 +1,24 @@
 // ============================================================================
-// One-off platform bootstrap — deploy once per tenant, at subscription scope:
+// One-off platform bootstrap. Deployed by the central repo's own
+// `infra-bootstrap.yml` GitHub Actions workflow (OIDC, admin-triggered) —
+// NOT by anyone running `az` locally. See platform/README.md for the single
+// unavoidable manual step that has to precede this (creating the admin
+// identity `infra-bootstrap.yml` authenticates as) and platform/bootstrap-
+// admin-identity.sh for that script.
 //
-//   az deployment sub create \
-//     --location <region> \
-//     --template-file main.bicep \
-//     --parameters main.parameters.example.jsonc
+// Deploying this template is idempotent: re-running it reconciles drift
+// rather than failing on resources that already exist, so the admin can run
+// `infra-bootstrap.yml` as often as needed to "fix what's broken."
 //
 // Creates the hub RG (simulated hub network), the platform RG (shared
-// Container Apps environment, ACR, Key Vault), Azure Policy quota guardrails
-// and the per-repo provisioner function. See platform/README.md for the full
-// ordered bootstrap procedure (including the manual GitHub-side steps).
+// Container Apps environment, ACR, Key Vault) and Azure Policy quota
+// guardrails. Per-repo (per-fork) provisioning is a separate workflow
+// (`provision-fork.yml`) — see docs/ARCHITECTURE.md.
 //
 // NO secret values appear in this template or its parameter files. The only
 // secure input is the optional simulated-jumpbox admin password, prompted at
-// deploy time. All operational secrets (webhook secret, GitHub App key, TLS
-// cert) live exclusively in Key Vault — see docs/SECURITY.md.
+// deploy time. The only operational secret (the internal-CA TLS cert) lives
+// exclusively in Key Vault — see docs/SECURITY.md.
 // ============================================================================
 targetScope = 'subscription'
 
@@ -119,15 +123,16 @@ module policy 'modules/policy.bicep' = {
 }
 
 // ----------------------------------------------------------------------------
-// Custom role for the CI cert-binding step: lets a per-repo service principal
-// upload/read certificates on the shared CAE without holding Contributor on
-// the platform RG. Granted per-repo by the provisioner, scoped to the CAE.
+// Custom role for the CI cert-binding step: lets a per-repo (per-fork)
+// service principal upload/read certificates on the shared CAE without
+// holding Contributor on the platform RG. Assigned per-fork by the
+// `provision-fork.yml` workflow, scoped to the CAE only.
 // ----------------------------------------------------------------------------
 resource certBinderRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
   name: guid(subscription().id, 'containerapps-cert-binder')
   properties: {
     roleName: 'Container Apps Certificate Binder (custom)'
-    description: 'Read the shared Container Apps environment and manage its certificates. Used by per-repo CI identities for custom domain binding only.'
+    description: 'Read the shared Container Apps environment and manage its certificates. Used by per-fork CI identities for custom domain binding only.'
     type: 'CustomRole'
     assignableScopes: [subscription().id]
     permissions: [
@@ -144,56 +149,14 @@ resource certBinderRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
 }
 
 // ----------------------------------------------------------------------------
-// Per-repo provisioner (Azure Function) + its RBAC.
-// ----------------------------------------------------------------------------
-module provisioner 'modules/provisioner.bicep' = {
-  name: 'provisioner'
-  scope: platformRg
-  params: {
-    location: location
-    keyVaultName: platform.outputs.keyVaultName
-    acrId: platform.outputs.acrId
-    acrLoginServer: platform.outputs.acrLoginServer
-    caeId: platform.outputs.caeId
-    internalDnsZoneName: internalDnsZoneName
-    dnsZoneResourceGroup: hubRgName
-    certBinderRoleDefinitionId: certBinderRole.id
-  }
-}
-
-// The provisioner creates per-repo RGs, app registrations' role assignments,
-// and managed identities — it needs Contributor + User Access Administrator
-// at subscription scope. Constrain further with a custom role in production.
-var contributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')
-var userAccessAdminRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9')
-
-resource provisionerContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(subscription().id, 'provisioner-contributor')
-  properties: {
-    principalId: provisioner.outputs.functionPrincipalId
-    roleDefinitionId: contributorRoleId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-resource provisionerUaa 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(subscription().id, 'provisioner-uaa')
-  properties: {
-    principalId: provisioner.outputs.functionPrincipalId
-    roleDefinitionId: userAccessAdminRoleId
-    principalType: 'ServicePrincipal'
-  }
-}
-
-// ----------------------------------------------------------------------------
-// Outputs consumed by the manual bootstrap steps (platform/README.md)
+// Outputs consumed by the bootstrap runbook (platform/README.md) and by the
+// provision-fork.yml workflow (certBinderRoleDefinitionId).
 // ----------------------------------------------------------------------------
 output logAnalyticsWorkspaceId string = hub.outputs.logAnalyticsWorkspaceId
 output dnsResolverInboundIp string = hub.outputs.dnsResolverInboundIp
 output caeId string = platform.outputs.caeId
 output caeStaticIp string = platform.outputs.caeStaticIp
+output acrId string = platform.outputs.acrId
 output acrLoginServer string = platform.outputs.acrLoginServer
 output keyVaultName string = platform.outputs.keyVaultName
-output provisionerFunctionName string = provisioner.outputs.functionAppName
-output provisionerPrincipalId string = provisioner.outputs.functionPrincipalId
 output certBinderRoleDefinitionId string = certBinderRole.id

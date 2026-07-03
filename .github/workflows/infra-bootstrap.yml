@@ -1,0 +1,116 @@
+# ============================================================================
+# Deploys/reconciles the shared hub + platform infrastructure.
+#
+# Admin-only in practice: workflow_dispatch can only be triggered by someone
+# with Write access to this repo, which is how the "only admins can run
+# pipelines" requirement is enforced — no custom gate needed.
+#
+# Safe to re-run any number of times: the Bicep templates are declarative,
+# so a re-run reconciles drift (fixes what's broken / recreates what's
+# missing) rather than failing because resources already exist.
+#
+# Authenticates via OIDC as the admin identity created once by
+# platform/bootstrap-admin-identity.sh (see platform/README.md). There is no
+# secret anywhere in this workflow — AZURE_CLIENT_ID/TENANT_ID/SUBSCRIPTION_ID
+# are plain (non-secret) repository variables.
+# ============================================================================
+name: Bootstrap platform infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      location:
+        description: 'Azure region'
+        required: true
+        default: 'uksouth'
+      what_if:
+        description: 'Preview changes only (az deployment sub what-if), do not apply'
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: infra-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Guard: admin identity must already be configured"
+        run: |
+          if [ -z "${{ vars.AZURE_CLIENT_ID }}" ]; then
+            echo "::error::AZURE_CLIENT_ID repo variable is not set. Run" \
+                 "platform/bootstrap-admin-identity.sh once first (see" \
+                 "platform/README.md) — this workflow cannot bootstrap its" \
+                 "own Azure trust."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC — no secrets)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: What-if preview
+        if: ${{ inputs.what_if }}
+        working-directory: platform/bicep
+        run: |
+          az deployment sub what-if \
+            --name citdev-bootstrap \
+            --location "${{ inputs.location }}" \
+            --template-file main.bicep \
+            --parameters main.parameters.jsonc 2>/dev/null \
+            || az deployment sub what-if \
+                 --name citdev-bootstrap \
+                 --location "${{ inputs.location }}" \
+                 --template-file main.bicep \
+                 --parameters main.parameters.example.jsonc
+
+      - name: Deploy (create-or-reconcile)
+        if: ${{ !inputs.what_if }}
+        id: deploy
+        working-directory: platform/bicep
+        env:
+          # Optional: set a JUMPBOX_ADMIN_PASSWORD repo secret to pin the
+          # simulated jumpbox's password across reconciles. If unset, a
+          # fresh random one is generated each run (fine — it's PoC-only and
+          # never printed; retrieve it from the VM resource via `az vm
+          # get-instance-view` / reset it with `az vm user update` if needed).
+          JUMPBOX_ADMIN_PASSWORD: ${{ secrets.JUMPBOX_ADMIN_PASSWORD }}
+        run: |
+          PARAMS=main.parameters.jsonc
+          [ -f "$PARAMS" ] || PARAMS=main.parameters.example.jsonc
+          PASSWORD="${JUMPBOX_ADMIN_PASSWORD:-$(openssl rand -base64 24)Aa1!}"
+          az deployment sub create \
+            --name "citdev-bootstrap-$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo run)" \
+            --location "${{ inputs.location }}" \
+            --template-file main.bicep \
+            --parameters "$PARAMS" \
+            --parameters jumpboxAdminPassword="$PASSWORD" \
+            -o json > "$RUNNER_TEMP/deploy-output.json"
+          unset PASSWORD
+          jq '.properties.outputs' "$RUNNER_TEMP/deploy-output.json"
+
+      - name: Job summary
+        if: ${{ !inputs.what_if }}
+        run: |
+          {
+            echo "## Platform infrastructure — reconciled"
+            echo ""
+            echo '```json'
+            jq '.properties.outputs | to_entries | map({(.key): .value.value}) | add' \
+              "$RUNNER_TEMP/deploy-output.json"
+            echo '```'
+            echo ""
+            echo "Copy \`acrLoginServer\`, \`caeId\`, \`keyVaultName\` — you'll need"
+            echo "them when running \`provision-fork.yml\` for the first fork."
+          } >> "$GITHUB_STEP_SUMMARY"

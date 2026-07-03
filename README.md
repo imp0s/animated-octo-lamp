@@ -14,21 +14,39 @@ to stand the platform up in a fresh Azure tenant.
 
 | You are… | Start here |
 |---|---|
-| **A citizen developer** building an app: create your repo from this template, edit `docker-compose.yml`, push to `main`, get an internal URL. | [docs/DEVELOPER-GUIDE.md](docs/DEVELOPER-GUIDE.md) |
-| **The platform team** standing the environment up (one-off) | [platform/README.md](platform/README.md) |
+| **A citizen developer** building an app: **fork** this repo, edit `docker-compose.yml`, wait to be provisioned, push to `main`, get an internal URL. | [docs/DEVELOPER-GUIDE.md](docs/DEVELOPER-GUIDE.md) |
+| **A platform admin** standing the environment up and onboarding forks | [platform/README.md](platform/README.md) |
+
+## Who can do what (all enforced by GitHub itself)
+
+- **Anyone** can fork this repo (it's public — GitHub doesn't allow
+  restricting forking on public repos) and read its contents.
+- **Only admins** (Write+ collaborators on this repo) can view or set its
+  secrets/variables, and only they can trigger its GitHub Actions workflows
+  — that's a GitHub permission default, not custom logic.
+- Provisioning a new fork additionally requires a **second admin's approval**
+  via a GitHub Environment (`fork-provisioning`) before any Azure resource
+  is created for it.
 
 ## What a developer gets
 
-1. Create a repo from this template (org members only).
-2. Automation provisions everything within a few minutes — a dedicated Azure
-   resource group, an OIDC identity scoped to that group only, and the
-   GitHub Actions **variables** (never secrets) your workflow needs.
-3. Push to `main`. The included workflow builds your containers, deploys them
-   to the shared ACA environment and prints your app's internal URL in the
-   job summary: `https://<repo-slug>-<service>.<internal-dns-zone>`.
+1. **Fork** this repo.
+2. An admin reviews the fork and runs the `provision-fork.yml` workflow
+   **in this (central) repo** — approved by a second admin — which creates a
+   dedicated Azure resource group, an OIDC identity scoped to that group
+   only, and prints a block of `gh variable set` commands.
+3. The developer runs those commands **against their own fork** — the one
+   manual hand-off step; everything else is automated.
+4. Push to `main`. The included workflow builds your containers, deploys
+   them to the shared ACA environment and prints your app's internal URL in
+   the job summary: `https://<repo-slug>-<service>.<internal-dns-zone>`.
 
 Your app is reachable **from the internal network only** — there is no public
-endpoint anywhere on this platform.
+endpoint anywhere on this platform. **All deployment — bootstrap, per-fork
+provisioning, and app deploys — runs inside GitHub Actions.** The only step
+that ever touches a local `az` CLI is the single one-time creation of the
+platform's admin identity (`platform/bootstrap-admin-identity.sh`), because
+nothing can authenticate to Azure over OIDC before that identity exists.
 
 ## Repository layout
 
@@ -36,13 +54,18 @@ endpoint anywhere on this platform.
 docker-compose.yml        Sample two-service app + the platform compose contract
 frontend/  backend/       Replace these with your own services
 .github/workflows/
-  deploy.yml              Build -> push -> deploy -> bind internal domain
+  deploy.yml              [runs in every FORK] build -> push -> deploy -> bind internal domain
+  infra-bootstrap.yml     [runs HERE, admin-only] deploy/reconcile the shared hub+platform infra
+  provision-fork.yml      [runs HERE, admin-only + approval] provision one forked repo
+  notify-fork.yml         [runs HERE, no privileges] files an issue when someone forks
 scripts/
   rewrite_compose.py      Renames services to <slug>-<service>, swaps builds for images
   bind_domain.sh          Cert + custom internal hostname + private DNS record
-platform/                 ONE-OFF bootstrap (platform team only — ignore as a developer)
-  bicep/                  Hub + platform + policy + provisioner infrastructure
-  provisioner/            Azure Function that provisions each new repo
+  provision_fork.sh       Per-fork RG + app registration + RBAC + pull identity (used by provision-fork.yml)
+platform/                 ONE-OFF bootstrap + fork onboarding (admin only — ignore as a developer)
+  bootstrap-admin-identity.sh  The one step that runs locally, ever (see below)
+  bicep/                  Hub + platform + policy infrastructure
+  state/repo-slugs.json   Fork -> slug mapping, maintained by provision-fork.yml commits
 docs/
   DEVELOPER-GUIDE.md      How to fork, build, deploy, debug
   ARCHITECTURE.md         Topology, naming conventions, traffic flows

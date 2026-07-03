@@ -1,0 +1,133 @@
+# ============================================================================
+# Provisions Azure resources for ONE forked repo, on admin demand.
+#
+# This replaces the "automation provisions your repo automatically" pattern
+# from earlier designs: GitHub cannot restrict forking of a PUBLIC repo to
+# org members, so anyone on GitHub can fork this repo into their own
+# personal account. There is therefore no trustworthy automatic signal to
+# provision on, and no token that can write configuration into an arbitrary
+# stranger's repo. Instead: an admin reviews the fork, then runs this
+# workflow by hand with the fork's `owner/repo`.
+#
+# Gates, both enforced by GitHub itself (nothing custom to maintain):
+#   - workflow_dispatch requires Write access to THIS repo.
+#   - the job also targets the `fork-provisioning` GitHub Environment, which
+#     you should configure with required reviewers (Settings -> Environments)
+#     for a second pair of eyes / four-eyes approval before Azure resources
+#     are created and before the federated-credential trust is extended to
+#     the fork.
+#
+# All Azure operations here are idempotent (existence-checked before create,
+# deterministic role-assignment names) — safe to re-run for the same fork to
+# fix a partial/failed provisioning run.
+#
+# Nothing secret is created, stored, or printed. The job summary prints the
+# resulting NON-secret configuration as ready-to-run `gh variable set`
+# commands for the fork owner to execute themselves against their own fork —
+# that hand-off is the one manual step in the whole pipeline (see
+# docs/DEVELOPER-GUIDE.md).
+# ============================================================================
+name: Provision a forked repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      fork_full_name:
+        description: 'The fork to provision, as owner/repo (e.g. someuser/animated-octo-lamp)'
+        required: true
+      app_prefix:
+        description: 'Prefix for Azure resource names'
+        required: true
+        default: 'citapp'
+
+permissions:
+  id-token: write
+  contents: write
+  actions: read
+
+concurrency:
+  group: provision-fork-state
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    environment: fork-provisioning
+    steps:
+      - name: "Guard: admin identity must already be configured"
+        run: |
+          if [ -z "${{ vars.AZURE_CLIENT_ID }}" ]; then
+            echo "::error::AZURE_CLIENT_ID repo variable is not set — run" \
+                 "platform/bootstrap-admin-identity.sh first."
+            exit 1
+          fi
+
+      - name: Verify the target is actually a fork of this repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ inputs.fork_full_name }}
+        run: |
+          parent=$(gh api "repos/${FORK}" --jq '.parent.full_name // empty')
+          if [ "$parent" != "${{ github.repository }}" ]; then
+            echo "::error::${FORK} is not a fork of ${{ github.repository }} (parent: '${parent:-none}')."
+            exit 1
+          fi
+          echo "REPO_ID=$(gh api "repos/${FORK}" --jq '.id')" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Azure login (OIDC — no secrets)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Provision
+        id: provision
+        env:
+          FORK: ${{ inputs.fork_full_name }}
+          APP_PREFIX: ${{ inputs.app_prefix }}
+          SUB_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ACR_ID: ${{ vars.ACR_ID }}
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+          ACA_ENVIRONMENT_ID: ${{ vars.ACA_ENVIRONMENT_ID }}
+          PLATFORM_KEY_VAULT_NAME: ${{ vars.PLATFORM_KEY_VAULT_NAME }}
+          TLS_CERT_NAME: ${{ vars.TLS_CERT_NAME }}
+          INTERNAL_DNS_ZONE: ${{ vars.INTERNAL_DNS_ZONE }}
+          DNS_ZONE_RESOURCE_GROUP: ${{ vars.DNS_ZONE_RESOURCE_GROUP }}
+          CERT_BINDER_ROLE_DEFINITION_ID: ${{ vars.CERT_BINDER_ROLE_DEFINITION_ID }}
+          LOCATION: ${{ vars.LOCATION }}
+        run: bash scripts/provision_fork.sh
+
+      - name: Commit updated slug-mapping state
+        run: |
+          git config user.name "citdev-platform-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add platform/state/repo-slugs.json
+          if git diff --cached --quiet; then
+            echo "state unchanged"
+          else
+            git commit -m "state: record slug for ${{ inputs.fork_full_name }}"
+            git push
+          fi
+
+      - name: Job summary — hand-off commands for the fork owner
+        run: |
+          {
+            echo "## Provisioned ${{ inputs.fork_full_name }}"
+            echo ""
+            echo "Send these commands to the fork owner. Run from a checkout of"
+            echo "**their own fork**, authenticated as themselves (\`gh auth login\`)."
+            echo "Nothing below is a secret — it's OIDC federation config, safe to"
+            echo "paste in chat, but keep the fork itself org-internal/private if"
+            echo "your org's convention requires it."
+            echo ""
+            echo '```bash'
+            cat "$RUNNER_TEMP/fork-variables.sh"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

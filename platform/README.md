@@ -1,154 +1,166 @@
 # Platform Bootstrap — One-Off Setup Runbook
 
-Everything in this directory is for the **platform team only** and is run
-**once per tenant**. Citizen developers never touch it.
+Everything in this directory is for the **platform admin(s)** only —
+citizen developers never touch it. Read [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)
+first if you haven't; this is the "how to actually run it" companion.
 
-> Reminder: this repo is public. Copy `*.example*` files before filling in
-> real values — the filled-in copies are gitignored. Secrets go **only**
-> into Key Vault, never into files, app settings source, or GitHub.
+> Reminder: this repo is public. Never commit filled-in parameter files —
+> only the `*.example*` variants belong in git (see `.gitignore`). There are
+> no secrets anywhere in this system except one optional simulated-VM
+> password; everything else is OIDC.
+
+## The permission model this relies on (set once, in repo Settings)
+
+1. Most people interacting with this repo only ever **fork** it — GitHub
+   allows that for anyone, on a public repo, and it needs no configuration.
+2. Give admins **Write** (or Admin) access to the central repo; leave
+   everyone else without collaborator access. GitHub then enforces the rest
+   for free: only Write+ collaborators can view/manage Actions secrets and
+   variables, and only Write+ collaborators can trigger `workflow_dispatch`.
+   There is nothing else to configure to satisfy "only admins can touch
+   secrets or run pipelines" — it's the default behaviour for that role.
+3. Create a GitHub **Environment** named `fork-provisioning` (Settings ->
+   Environments -> New environment) and add your admin team as **required
+   reviewers**. `provision-fork.yml` targets this environment, so even an
+   admin's own trigger pauses for a second admin's sign-off before any
+   Azure resource is created for a fork.
+4. Branch-protect `main` on this repo (required for the OIDC trust to mean
+   anything — the admin identity's federated credential is pinned to it).
 
 ## Prerequisites
 
-- Azure subscription in the target tenant; you hold **Owner** (role
-  assignments are created) and can grant **Microsoft Graph app permissions**
-  (Privileged Role Administrator / Global Administrator for step 5).
-- GitHub **organisation owner** (creates the GitHub App and org webhook).
-- Tooling: `az` CLI ≥ 2.60 (with Bicep), Azure Functions Core Tools v4,
-  `openssl`.
+- Azure subscription; a user who can create app registrations, grant
+  Microsoft Graph app permissions, and hold Owner (or Contributor + User
+  Access Administrator) on the subscription, to run the one local step below.
+- `az` CLI ≥ 2.60, `jq`. (After the one local step, no more local `az` —
+  every deployment from here on runs inside GitHub Actions.)
 
-## 1. Deploy the infrastructure
+## 1. Bootstrap the admin identity (the one thing that runs locally, ever)
 
-```bash
-cd platform/bicep
-cp main.parameters.example.jsonc main.parameters.jsonc   # fill in YOUR values
-az deployment sub create \
-  --name citdev-bootstrap \
-  --location <region> \
-  --template-file main.bicep \
-  --parameters main.parameters.jsonc \
-  --parameters jumpboxAdminPassword='<prompted-or-generated, do not save>'
-```
-
-Note the outputs — you need them below:
-`keyVaultName`, `acrLoginServer`, `caeId`, `caeStaticIp`,
-`dnsResolverInboundIp`, `provisionerFunctionName`, `provisionerPrincipalId`.
-
-This creates: hub VNet + firewall + Private DNS Resolver + internal DNS zone
-+ Log Analytics (+ simulated jumpbox/Bastion), platform VNet + shared CAE +
-ACR + Key Vault + budget, quota policies, the custom cert-binder role, and
-the provisioner Function App shell with Contributor/UAA at subscription
-scope.
-
-## 2. Create the GitHub App (org authentication for the provisioner)
-
-GitHub org → Settings → Developer settings → GitHub Apps → New:
-
-- Permissions: **Repository → Variables: Read and write**, Metadata: read.
-  Nothing else. No webhook on the App itself (the org webhook is separate).
-- Install the App on the organisation (all repositories, or at least repos
-  created from the template).
-- Record the **App ID** and the **Installation ID** (from the installation
-  page URL), and generate a **private key** (`.pem` download).
-
-## 3. Store the secrets in Key Vault (the only place they ever live)
+GitHub Actions cannot authenticate to Azure before an Entra app registration
+and federated credential exist for it to use — something has to create that
+trust anchor first, and it cannot be GitHub Actions itself. Run once:
 
 ```bash
-KV=<keyVaultName output>
-
-# Webhook HMAC secret — generate, store, and keep for step 6 only
-WEBHOOK_SECRET=$(openssl rand -hex 32)
-az keyvault secret set --vault-name "$KV" --name github-webhook-secret --value "$WEBHOOK_SECRET"
-
-# GitHub App private key
-az keyvault secret set --vault-name "$KV" --name github-app-private-key --file <downloaded>.pem
-rm <downloaded>.pem   # the Vault copy is now the only copy
-
-# Internal-CA TLS certificate for app hostnames (wildcard for the app zone)
-az keyvault certificate import --vault-name "$KV" --name internal-wildcard-cert --file wildcard.pfx
+az login
+./platform/bootstrap-admin-identity.sh --org <your-org-or-username> --repo <this-repo-name>
 ```
 
-You need `Key Vault Secrets Officer` / `Certificates Officer` on the vault
-to do this (grant temporarily, remove after). Retrieval procedures and the
-full protection model are in [docs/SECURITY.md](../docs/SECURITY.md).
+It prints three values — paste them into
+**Settings -> Secrets and variables -> Actions -> Variables**:
 
-## 4. Configure and publish the provisioner function
+```
+AZURE_CLIENT_ID
+AZURE_TENANT_ID
+AZURE_SUBSCRIPTION_ID
+```
+
+These are not secrets (there is no client secret — OIDC federation issues
+none), but only admins can see or set them, per the permission model above.
+
+## 2. Run the infrastructure bootstrap workflow
+
+Actions tab -> **Bootstrap platform infrastructure** -> Run workflow.
+Tick "Preview changes only" first if you want a `what-if` diff before
+applying.
+
+This runs `az deployment sub create` against `platform/bicep/main.bicep`
+**inside GitHub Actions**, authenticated as the admin identity over OIDC —
+no local `az` involved. It is idempotent: run it again any time to reconcile
+drift or pick up a Bicep change; it will not fail because resources already
+exist.
+
+Copy the workflow's job-summary outputs into repo variables (same place as
+step 1) — `provision-fork.yml` reads these:
+
+```
+ACR_ID
+ACR_LOGIN_SERVER
+ACA_ENVIRONMENT_ID
+PLATFORM_KEY_VAULT_NAME
+CERT_BINDER_ROLE_DEFINITION_ID
+LOCATION                        # the region you deployed to
+INTERNAL_DNS_ZONE                # matches internalDnsZoneName in your params
+DNS_ZONE_RESOURCE_GROUP          # your hubRgName, e.g. rg-poc-hub
+TLS_CERT_NAME                    # internal-wildcard-cert, see step 3
+```
+
+## 3. Load the one operational secret: the internal TLS certificate
+
+The only actual secret in this entire system. Store it directly in the
+shared Key Vault — never in GitHub, never in a file in this repo:
 
 ```bash
-FUNC=<provisionerFunctionName output>
-az functionapp config appsettings set -g rg-poc-platform -n "$FUNC" --settings \
-  ALLOWED_TEMPLATE_REPOS='<org>/<this-template-repo>' \
-  GITHUB_APP_ID='<app id>' \
-  GITHUB_INSTALLATION_ID='<installation id>' \
-  APP_PREFIX='<your naming prefix, e.g. citapp>'
-
-cd platform/provisioner
-func azure functionapp publish "$FUNC" --python
+az keyvault certificate import \
+  --vault-name <PLATFORM_KEY_VAULT_NAME from step 2> \
+  --name internal-wildcard-cert \
+  --file wildcard.pfx
 ```
 
-## 5. Grant the function Microsoft Graph permission (manual — Bicep cannot)
+(This one command needs `Key Vault Certificates Officer` on the vault —
+grant it to yourself temporarily, then remove it. Everything else in this
+runbook runs as the admin identity via GitHub Actions.)
 
-The function creates app registrations, so its managed identity needs
-**`Application.ReadWrite.OwnedBy`** (app role) on Microsoft Graph:
+## 4. One-time DNS handover
 
-```bash
-MI_ID=<provisionerPrincipalId output>
-GRAPH_SP=$(az ad sp show --id 00000003-0000-0000-c000-000000000000 --query id -o tsv)
-ROLE_ID=$(az ad sp show --id 00000003-0000-0000-c000-000000000000 \
-  --query "appRoles[?value=='Application.ReadWrite.OwnedBy'].id | [0]" -o tsv)
-az rest --method POST \
-  --url "https://graph.microsoft.com/v1.0/servicePrincipals/$MI_ID/appRoleAssignments" \
-  --body "{\"principalId\":\"$MI_ID\",\"resourceId\":\"$GRAPH_SP\",\"appRoleId\":\"$ROLE_ID\"}"
-```
+Your internal DNS admins add **one** conditional forwarding rule, using the
+`dnsResolverInboundIp` output from step 2:
 
-## 6. Create the org webhook
+> queries for `*.<INTERNAL_DNS_ZONE>` -> `<dnsResolverInboundIp>`
 
-GitHub org → Settings → Webhooks → Add:
+Not needed for the PoC's simulated jumpbox, which resolves via the linked
+private DNS zone automatically.
 
-- Payload URL: `https://<function-host>/api/github/webhook`
-- Content type: `application/json`
-- Secret: the `WEBHOOK_SECRET` from step 3 (paste, then discard your copy)
-- Events: **Repositories** only.
+## 5. Onboard a developer
 
-## 7. Mark this repo as a template + protect main
+1. They fork this repo ("Use this template" is not used here — a real git
+   **fork**, per the platform's design).
+2. `notify-fork.yml` (no privileges, already active) files an issue in this
+   repo so you know a fork exists.
+3. Review it, then Actions tab -> **Provision a forked repo** -> Run
+   workflow -> enter their `owner/repo`.
+4. The `fork-provisioning` environment pauses the run for a second admin's
+   approval (step 0.3 above). Once approved, it creates their resource
+   group, app registration + federated credential, RBAC, and pull identity —
+   all idempotently, all via OIDC, no secrets created.
+5. The job summary prints a block of `gh variable set ... --repo
+   owner/repo` commands. Send those to the developer; they run them from a
+   checkout of **their own fork**, authenticated as themselves. That's the
+   one manual hand-off in the pipeline — see
+   [docs/DEVELOPER-GUIDE.md](../docs/DEVELOPER-GUIDE.md) for their side of it.
+6. They push to `main`; their `deploy.yml` takes it from there.
 
-- Repo Settings → check **Template repository**.
-- Confirm `ALLOWED_TEMPLATE_REPOS` (step 4) matches its `org/name` exactly.
-- Branch-protect `main` on the template **and require it on app repos** —
-  the OIDC trust is pinned to `main`, so that branch is the deploy boundary.
+Re-running `provision-fork.yml` for the same fork later (e.g. after a
+partial failure, or to rotate the pull identity) is safe — every step is
+existence-checked and reuses what's already there.
 
-## 8. One-time DNS handover (the only ask of the firm's DNS team, ever)
+## 6. Monitoring (manual setup, run once)
 
-Internal DNS admins add **one conditional forwarding rule**:
+- **Core quota**: schedule a check of `az containerapp env list-usages --id
+  <ACA_ENVIRONMENT_ID>` (a small scheduled workflow using the admin identity
+  works fine here too); alert at 80%.
+- **Idle-environment early warning** (90-day whole-environment
+  auto-deletion): a scheduled-query alert on the shared Log Analytics
+  workspace, firing if `ContainerAppSystemLogs_CL` has had zero entries for
+  60 days.
+- **Budget**: thresholds are deployed by Bicep; the cost owner supplies the
+  real figures in `main.parameters.jsonc`.
 
-> queries for `*.<internal app zone>` → `<dnsResolverInboundIp output>`
+## 7. Smoke test
 
-During the PoC (no corp network) this is unnecessary — the jumpbox resolves
-via the linked private DNS zone automatically.
-
-## 9. Monitoring (manual setup)
-
-- **Core quota**: check `az containerapp env list-usages --id <caeId>` on a
-  schedule (Logic App / scheduled function); alert at **80%**.
-- **Idle-environment early warning** (90-day zero-activity auto-delete):
-  scheduled-query alert on the shared Log Analytics workspace — fire if
-  `ContainerAppSystemLogs_CL` has no entries for **60 days**.
-- **Budget**: thresholds deployed in Bicep; cost owner supplies real figures.
-- Wire ACA environment + firewall diagnostics into `law-poc-shared`.
-
-## 10. Smoke test
-
-1. Create a new repo from the template.
-2. Watch the function logs (`func azure functionapp logstream` or App
-   Insights); confirm RG, app registration and repo **variables** appear.
-3. Push a trivial commit to `main`; the deploy workflow should go green and
-   print the internal URL in the job summary.
-4. From the jumpbox (Bastion), browse `https://<slug>-frontend.<zone>` —
-   expect the sample page with a successful backend call.
-5. Negative tests: a repo **not** from the template gets nothing; a deploy
-   requesting 2 vCPU is denied by policy.
+1. Fork this repo from a second GitHub account (or ask a colleague to).
+2. Confirm the `notify-fork.yml` issue appears.
+3. Run `provision-fork.yml`, approve it, confirm the RG/app
+   registration/RBAC/identity all appear in the Azure Portal and
+   `platform/state/repo-slugs.json` gets a new commit.
+4. Have the fork owner run the hand-off commands and push to `main`;
+   confirm `deploy.yml` goes green and prints an internal URL.
+5. From the jumpbox, browse that URL; confirm the sample page loads.
+6. Negative test: try deploying a container asking for 2 vCPU — confirm
+   Azure Policy denies it.
 
 ## Tear-down / go-live
 
-See [docs/GO-LIVE.md](../docs/GO-LIVE.md) for the simulated components that
-must be removed or re-pointed, and the security tightening (private runners,
-ACR/KV public access off, provisioner role reduction) that goes with it.
+See [docs/GO-LIVE.md](../docs/GO-LIVE.md) for the simulated components to
+remove or re-point, and [docs/KNOWN-GAPS.md](../docs/KNOWN-GAPS.md) for the
+scope cuts this design deliberately makes.
